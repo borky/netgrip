@@ -10,8 +10,9 @@ import (
 func npReset(t *testing.T) {
 	t.Helper()
 	npNames.Store(nil)
+	npGuesses.Store(nil)
 	old := npNow
-	t.Cleanup(func() { npNames.Store(nil); npNow = old })
+	t.Cleanup(func() { npNames.Store(nil); npGuesses.Store(nil); npNow = old })
 }
 
 func TestWithNetPulseNamesOnlyFillsBareAddresses(t *testing.T) {
@@ -113,5 +114,42 @@ func TestNetPulseNamesExpireAndCanBeEmptied(t *testing.T) {
 	NoteNetPulseNames(map[string]string{})
 	if WithNetPulseNames(c)[0].Name != "02:00:00:00:00:01" {
 		t.Fatal("an empty reply kept old names")
+	}
+}
+
+// A guess shows only where there is no name at all, NetPulse's included,
+// is marked as one, is checked like the names, and expires like them.
+func TestNetPulseGuessesAreLastAndMarked(t *testing.T) {
+	npReset(t)
+	clients := []Client{
+		{MAC: "02:00:00:00:00:01", Name: "02:00:00:00:00:01"}, // only a guess
+		{MAC: "02:00:00:00:00:02", Name: "02:00:00:00:00:02"}, // a name and a guess: the name
+		{MAC: "02:00:00:00:00:03", Name: "kitchen"},           // its own name
+		{MAC: "02:00:00:00:00:04", Name: "02:00:00:00:00:04"}, // a guess that is just a MAC
+	}
+	NoteNetPulseNames(map[string]string{"02:00:00:00:00:02": "Office printer"})
+	NoteNetPulseGuesses(map[string]string{
+		"02:00:00:00:00:01": "Amazon Linux-0001",
+		"02:00:00:00:00:02": "Linux-0002",
+		"02:00:00:00:00:03": "Linux-0003",
+		"02:00:00:00:00:04": "02:00:00:00:00:04",
+	})
+	got := WithNetPulseNames(clients)
+	if got[0].Name != "Amazon Linux-0001" || got[0].NameSource != "netpulse-guess" {
+		t.Errorf("guess: %+v", got[0])
+	}
+	if got[1].Name != "Office printer" || got[1].NameSource != "netpulse" {
+		t.Errorf("a guess won over a name: %+v", got[1])
+	}
+	if got[2].Name != "kitchen" || got[2].NameSource != "" {
+		t.Errorf("a guess replaced a real name: %+v", got[2])
+	}
+	if got[3].NameSource != "" {
+		t.Errorf("a MAC-like guess was used: %+v", got[3])
+	}
+	// Expired like the names.
+	npNow = func() time.Time { return time.Now().Add(25 * time.Hour) }
+	if got := WithNetPulseNames(clients); got[0].NameSource != "" {
+		t.Errorf("an old guess is still shown: %+v", got[0])
 	}
 }

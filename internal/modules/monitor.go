@@ -126,8 +126,11 @@ func (m *Monitor) checkNewClients() {
 		if name == "" {
 			name = "Unknown device"
 		}
-		if c.NameSource == "netpulse" {
+		switch c.NameSource {
+		case "netpulse":
 			name += " (NetPulse)"
+		case "netpulse-guess":
+			name += " (NetPulse guess)"
 		}
 		notifyAll("NetGrip",
 			fmt.Sprintf("📱 <b>NetGrip</b>\nNew client: <b>%s</b>\nMAC: %s · %s", htmlEsc(name), c.MAC, c.Type),

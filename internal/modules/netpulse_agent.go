@@ -173,6 +173,7 @@ func StopNetPulseAgent() {
 	}
 	// Names from the server that was just stopped or replaced go with it.
 	npNames.Store(nil)
+	npGuesses.Store(nil)
 	if npBaseCancel != nil {
 		npBaseCancel()
 		npBaseCancel = nil
@@ -508,6 +509,7 @@ func applyNetPulseAgent(p netpulsePaths) {
 	}
 	// Names from the server that was just stopped or replaced go with it.
 	npNames.Store(nil)
+	npGuesses.Store(nil)
 	npGen++
 	npStatus = runtime.Status{}
 	base := npBaseCtx
@@ -582,6 +584,14 @@ func applyNetPulseAgent(p netpulsePaths) {
 		defer npMu.Unlock()
 		if gen == npGen {
 			NoteNetPulseNames(names)
+		}
+	}
+	// The same for the labels NetPulse inferred for unnamed devices.
+	opts.OnDeviceGuesses = func(guesses map[string]string) {
+		npMu.Lock()
+		defer npMu.Unlock()
+		if gen == npGen {
+			NoteNetPulseGuesses(guesses)
 		}
 	}
 

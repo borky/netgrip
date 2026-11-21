@@ -36,13 +36,27 @@ type npNameSet struct {
 
 var (
 	npNames atomic.Pointer[npNameSet]
-	npNow   = time.Now // tests
+	// npGuesses: the labels NetPulse inferred for devices with no name
+	// ("Amazon Linux-F719"): shown only where there is no name at all, not
+	// even NetPulse's, and marked as a guess.
+	npGuesses atomic.Pointer[npNameSet]
+	npNow     = time.Now // tests
 )
 
 // NoteNetPulseNames takes the names from a push reply (the agent's
 // callback). Everything in it came from another machine: only well-formed
 // MACs, and printable names of a sensible length, are kept.
 func NoteNetPulseNames(in map[string]string) {
+	npNames.Store(npCleanSet(in))
+}
+
+// NoteNetPulseGuesses takes the inferred labels from a push reply, checked
+// like the names.
+func NoteNetPulseGuesses(in map[string]string) {
+	npGuesses.Store(npCleanSet(in))
+}
+
+func npCleanSet(in map[string]string) *npNameSet {
 	out := make(map[string]string, min(len(in), npNamesMax))
 	for mac, name := range in {
 		if len(out) >= npNamesMax {
@@ -58,7 +72,7 @@ func NoteNetPulseNames(in map[string]string) {
 		}
 		out[mac] = name
 	}
-	npNames.Store(&npNameSet{names: out, at: npNow()})
+	return &npNameSet{names: out, at: npNow()}
 }
 
 // npCleanName drops control and invisible format characters, folds runs
@@ -97,7 +111,15 @@ func npCleanName(s string) string {
 
 // netpulseNameFor: NetPulse's name for mac, or "" (none, or too old).
 func netpulseNameFor(mac string) string {
-	s := npNames.Load()
+	return npSetLookup(npNames.Load(), mac)
+}
+
+// netpulseGuessFor: NetPulse's inferred label for mac, or "".
+func netpulseGuessFor(mac string) string {
+	return npSetLookup(npGuesses.Load(), mac)
+}
+
+func npSetLookup(s *npNameSet, mac string) string {
 	if s == nil || npNow().Sub(s.at) > npNamesMaxAge {
 		return ""
 	}
@@ -106,12 +128,13 @@ func netpulseNameFor(mac string) string {
 
 // WithNetPulseNames returns a copy of clients in which a client NetGrip
 // has no name for (its name is its address, and nothing named it) shows
-// NetPulse's, marked with NameSource "netpulse". The list passed in is not
+// NetPulse's, marked with NameSource "netpulse", or failing that the label
+// NetPulse inferred, marked "netpulse-guess". The list passed in is not
 // changed.
 func WithNetPulseNames(clients []Client) []Client {
 	out := make([]Client, len(clients))
 	copy(out, clients)
-	if npNames.Load() == nil {
+	if npNames.Load() == nil && npGuesses.Load() == nil {
 		return out
 	}
 	for i := range out {
@@ -121,6 +144,10 @@ func WithNetPulseNames(clients []Client) []Client {
 		}
 		if n := netpulseNameFor(c.MAC); n != "" {
 			c.Name, c.NameSource = n, "netpulse"
+		} else if g := netpulseGuessFor(c.MAC); g != "" {
+			// Last of all: what NetPulse could tell from the maker and the
+			// OS, marked as a guess.
+			c.Name, c.NameSource = g, "netpulse-guess"
 		}
 	}
 	return out

@@ -590,6 +590,8 @@ export default {
     summaryTitle: "Your devices",
     fromNetPulse: "NetPulse",
     fromNetPulseTip: "Name from NetPulse: this router knows none for the device. Edit it to give it one of its own.",
+    guessFromNetPulse: "guessed (NetPulse)",
+    guessFromNetPulseTip: "A guess by NetPulse from the maker and the software it runs: this device has no name. Edit it to give it one.",
     search: "Search by name, IP, MAC, type or network",
     filterConn: "Connection",
     connAll: "Any connection",

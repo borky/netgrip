@@ -3,6 +3,7 @@ import { useTranslation } from "react-i18next";
 import { Pin, Trash2 } from "lucide-react";
 import { api } from "../../api";
 import type { Client, LANConfig } from "../../types";
+import { nameFromNetPulse } from "../../types";
 import {
   ActionBanner, Button, Card, ConfirmDialog, EmptyState, Field, Pill,
 } from "../ui";
@@ -48,7 +49,7 @@ export function ReservationsCard({ cfg, onChange, index = 1 }: {
     const c = clients.find((x) => x.mac?.toLowerCase() === mac.trim().toLowerCase());
     if (c) {
       // A name shown from NetPulse is display only: never offered for DHCP.
-      if (c.name && c.name_source !== "netpulse") setRName(c.name);
+      if (c.name && !nameFromNetPulse(c)) setRName(c.name);
       if (c.ip && isValidIp(c.ip)) setRIp(c.ip);
     }
   };
@@ -142,12 +143,12 @@ export function ReservationsCard({ cfg, onChange, index = 1 }: {
             inputProps={{ value: rIp, onFocus: () => { if (!rIp) setRIp(defaultIp()); }, onChange: (e) => setRIp(e.target.value), placeholder: "192.168.8.10" }} />
           <datalist id="resv-clients">
             {clients.map((c) => {
-              const name = c.name_source === "netpulse" ? "" : c.name;
+              const name = nameFromNetPulse(c) ? "" : c.name;
               return c.mac ? <option key={c.mac} value={c.mac} label={name || c.ip || undefined}>{`${name || c.ip || ""} · ${c.mac}`}</option> : null;
             })}
           </datalist>
           <datalist id="resv-clients-name">
-            {clients.map((c) => (c.name && c.name_source !== "netpulse" ? <option key={c.mac} value={c.name} label={c.ip || undefined}>{`${c.name} · ${c.ip || ""}`}</option> : null))}
+            {clients.map((c) => (c.name && !nameFromNetPulse(c) ? <option key={c.mac} value={c.name} label={c.ip || undefined}>{`${c.name} · ${c.ip || ""}`}</option> : null))}
           </datalist>
           <Button size="sm" onClick={add} disabled={busy || !rMac || !rIp || !!formError} loading={busy}>
             {t("lan.pin")}

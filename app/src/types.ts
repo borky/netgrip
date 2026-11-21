@@ -2092,3 +2092,9 @@ export interface ButtonsListen {
   last_press?: ButtonPress;
   listen_until?: number;
 }
+
+/** The client's name came from NetPulse (a name, or a label it guessed):
+ *  shown only, never written to DHCP or offered as a name. */
+export function nameFromNetPulse(c: { name_source?: string }): boolean {
+  return c.name_source === "netpulse" || c.name_source === "netpulse-guess";
+}

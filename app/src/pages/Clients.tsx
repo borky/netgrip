@@ -4,6 +4,7 @@ import { useTranslation } from "react-i18next";
 import { ArrowDown, ArrowUp, ArrowUpDown, Ban, MoreVertical, Pencil, Pin, Search, Smartphone, Wifi, Cable, Eye, Clock, Pause, Play, Gauge } from "lucide-react";
 import { api } from "../api";
 import type { BlockedClient, Client, DeviceType, NftQoSProbe, ParentalProbe, ParentalRule, Quota, QuotaProbe, QuotaUsage } from "../types";
+import { nameFromNetPulse } from "../types";
 import { Banner, Button, Card, ConfirmDialog, EmptyState, Field, Input, Modal, Pill, SegmentedControl, SkeletonRows, Toggle } from "../components/ui";
 import { DEVICE_TYPES, DEVICE_TYPE_KEYS, deviceTypeIcon } from "../components/clients/catalog";
 import { IlluDevices } from "../components/ui/illustrations";
@@ -423,6 +424,9 @@ export function ClientsPage() {
             {c.device_type ? t(DEVICE_TYPES[c.device_type as DeviceType]?.labelKey ?? "clients.type.other") : c.mac}
             {c.name_source === "netpulse" && (
               <span className="text-faint" title={t("clients.fromNetPulseTip")}> · {t("clients.fromNetPulse")}</span>
+            )}
+            {c.name_source === "netpulse-guess" && (
+              <span className="text-faint" title={t("clients.guessFromNetPulseTip")}> · {t("clients.guessFromNetPulse")}</span>
             )}
           </span>
         </span>
@@ -879,6 +883,9 @@ function DetailClientModal({ client, rate, qos, onUpdateQos, parental, onUpdateP
             {client.name_source === "netpulse" && (
               <span className="block text-caption text-faint">{t("clients.fromNetPulseTip")}</span>
             )}
+            {client.name_source === "netpulse-guess" && (
+              <span className="block text-caption text-faint">{t("clients.guessFromNetPulseTip")}</span>
+            )}
             <span className="inline-flex items-center gap-1.5 text-caption text-muted">
               <span className="h-1.5 w-1.5 rounded-full bg-ok" aria-hidden="true" />
               {connLabel}
@@ -886,7 +893,7 @@ function DetailClientModal({ client, rate, qos, onUpdateQos, parental, onUpdateP
           </div>
         </div>
         <div className="rounded-md border border-border/60 px-3 divide-y divide-border/60">
-          <DetailRow label={t("clients.host")} value={client.name_source === "netpulse" ? client.mac : client.name || client.mac} />
+          <DetailRow label={t("clients.host")} value={nameFromNetPulse(client) ? client.mac : client.name || client.mac} />
           <DetailRow label={t("clients.typeLabel")}
             value={<span className="inline-flex items-center gap-1.5"><span className="text-teal"><DevIcon size={14} aria-hidden="true" /></span>{t(DEVICE_TYPES[client.device_type as DeviceType]?.labelKey ?? "clients.type.other")}</span>} />
           <DetailRow label={t("clients.connection")}
@@ -1400,14 +1407,14 @@ function EditClientModal({ client, busy, onSave, onClose }: {
     if (!client) return;
     // A name shown from NetPulse is not this device's own: never pre-filled,
     // so saving (a type, say) does not make it one. It is the hint instead.
-    setName(client.name && client.name !== client.mac && client.name_source !== "netpulse" ? client.name : "");
+    setName(client.name && client.name !== client.mac && !nameFromNetPulse(client) ? client.name : "");
     setDeviceType(client.device_type || "other");
     setReserved(client.reserved);
     setIp(client.ip ?? "");
   }, [client]);
 
   if (!client) return null;
-  const hasCustom = (client.name && client.name !== client.mac && client.name_source !== "netpulse") || !!client.device_type;
+  const hasCustom = (client.name && client.name !== client.mac && !nameFromNetPulse(client)) || !!client.device_type;
   const ipValid = !reserved || /^\d{1,3}(\.\d{1,3}){3}$/.test(ip.trim());
 
   return (
@@ -1429,7 +1436,7 @@ function EditClientModal({ client, busy, onSave, onClose }: {
       <div className="flex flex-col gap-4">
         <Field label={t("clients.nameLabel")} inputProps={{
           value: name, onChange: (e) => setName(e.target.value),
-          placeholder: client.name_source === "netpulse" ? client.name : t("clients.namePlaceholder"), maxLength: 40,
+          placeholder: nameFromNetPulse(client) ? client.name : t("clients.namePlaceholder"), maxLength: 40,
         }} />
         <div className="relative">
           <Field label={t("clients.typeLabel")}>
