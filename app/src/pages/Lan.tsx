@@ -8,6 +8,7 @@ import { LanConfigCard } from "../components/lan/LanConfigCard";
 import { ReservationsCard } from "../components/lan/ReservationsCard";
 import { DnsCard } from "../components/lan/DnsCard";
 import { Ipv6Card } from "../components/services/Ipv6Card";
+import { CastCard } from "../components/lan/CastCard";
 
 /**
  * Red local (lan.md): "las direcciones de tu casa", DNS y "direcciones que
@@ -58,6 +59,7 @@ export function LanPage({ ipv6, onIpv6Change }: {
           <DnsCard index={1} />
           <ReservationsCard cfg={cfg} onChange={setCfg} index={2} />
           <Ipv6Card probe={ipv6} onChange={onIpv6Change} index={3} />
+          <CastCard index={4} />
         </>
       )}
     </div>

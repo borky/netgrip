@@ -434,6 +434,19 @@ const realApi = {
       body: JSON.stringify({ iface }),
     }),
   portforward: () => request<import("./types").FwdProbe>("/api/portforward"),
+  cast: () => request<import("./types").CastProbe>("/api/cast"),
+  setCast: (cfg: import("./types").CastConfig) =>
+    request<import("./types").ModuleResult<import("./types").CastProbe>>("/api/cast", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(cfg),
+    }),
+  castDiscover: (networks: string[]) =>
+    request<{ devices: import("./types").CastFound[] }>("/api/cast/discover", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ networks }),
+    }),
   allowlists: () => request<import("./types").AllowProbe>("/api/allowlists"),
   saveAllowlist: (list: { id?: string; name: string; keep_hours: number; entries: import("./types").AllowEntry[]; force?: boolean }) =>
     allowRequest("/api/allowlists", list),

@@ -192,6 +192,18 @@ const demoQ: { state: QuarantineProbe; you: string } = {
 };
 const qResult = async (): Promise<QResult> => { await wait(200, 500); return { status: "applied", state: structuredClone(demoQ.state) }; };
 
+const demoCast: T.CastProbe = {
+  supported: true,
+  config: { enabled: false, phones: [], tvs: [], devices: [], mdns: false, internet: true },
+  networks: [
+    { interface: "guest", device: "br-guest", zone: "guest", subnet: "192.168.9.0/24" },
+    { interface: "iot", device: "br-lan.20", zone: "iot", subnet: "192.168.20.0/24" },
+    { interface: "lan", device: "br-lan", zone: "lan", subnet: "192.168.8.0/24" },
+  ],
+  status: { copy_active: false, rules_present: false, repeater_running: false, searches: 0 },
+  needs_packages: ["kmod-nft-netdev", "mdns-repeater"],
+};
+
 /** The demo's "who uses which list", from the port rules. */
 function demoAllowUsers() {
   for (const l of state.allow.lists) {
@@ -894,6 +906,24 @@ export const demoApi: typeof api = {
     await wait(400, 800);
     state.access.panel.session_ttl = `${minutes}m`;
     return { status: "ok", panel: state.access.panel };
+  },
+  cast: async () => get(demoCast),
+  setCast: async (cfg) => {
+    await wait(900, 1500);
+    demoCast.config = { ...cfg };
+    demoCast.status = { copy_active: cfg.enabled, rules_present: cfg.enabled, repeater_running: cfg.enabled && cfg.mdns, searches: cfg.enabled ? 12 : 0 };
+    if (cfg.enabled) demoCast.needs_packages = [];
+    return { status: "applied", rolled_back: false, state: demoCast };
+  },
+  castDiscover: async (networks) => {
+    await wait(2500, 3200);
+    return {
+      devices: networks.includes("iot") ? [
+        { mac: "02:00:00:00:00:19", ip: "192.168.20.19", network: "iot", name: "Kitchen Display", model: "DUMMY5", kinds: ["youtube"], dial_ports: [8181], answered: true },
+        { mac: "02:00:00:00:00:21", ip: "192.168.20.21", network: "iot", name: "Living Room TV", model: "Chromecast", kinds: ["chromecast"], answered: true },
+        { mac: "02:00:00:00:00:30", ip: "192.168.20.30", network: "iot", name: "Robot vacuum", kinds: [], answered: false },
+      ] : [],
+    };
   },
   remoteAccess: () => get(state.remote),
   setRemoteAccess: async (opts) => { Object.assign(state.remote, opts); return write(state.remote); },

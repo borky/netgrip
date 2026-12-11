@@ -104,6 +104,7 @@ func main() {
 	modules.StartButtons()
 	modules.StartWiredKeepalive()
 	modules.StartAllowlists()
+	modules.StartCast()
 	modules.StartBanipWarmup()
 	modules.StartAnnouncements()
 	// The login form posts the router's root password, so how the panel

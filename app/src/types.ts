@@ -2098,3 +2098,55 @@ export interface ButtonsListen {
 export function nameFromNetPulse(c: { name_source?: string }): boolean {
   return c.name_source === "netpulse" || c.name_source === "netpulse-guess";
 }
+
+/* Cast across networks (modules/cast.go). */
+export type CastKind = "youtube" | "chromecast" | "airplay";
+
+export interface CastDevice {
+  mac: string;
+  name?: string;
+  kinds?: CastKind[];
+  dial_ports?: number[];
+}
+
+export interface CastConfig {
+  enabled: boolean;
+  phones: string[];
+  tvs: string[];
+  devices: CastDevice[];
+  mdns: boolean;
+  internet: boolean;
+}
+
+export interface CastNetwork {
+  interface: string;
+  device: string;
+  zone: string;
+  subnet: string;
+}
+
+export interface CastProbe {
+  supported: boolean;
+  reason?: string;
+  config: CastConfig;
+  networks: CastNetwork[];
+  status: {
+    copy_active: boolean;
+    rules_present: boolean;
+    repeater_running: boolean;
+    searches: number;
+    problems?: string[];
+  };
+  needs_packages?: string[];
+}
+
+export interface CastFound {
+  mac: string;
+  ip?: string;
+  network: string;
+  name?: string;
+  model?: string;
+  kinds: CastKind[];
+  dial_ports?: number[];
+  answered: boolean;
+}
