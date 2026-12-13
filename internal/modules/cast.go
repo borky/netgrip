@@ -82,8 +82,11 @@ var (
 	castServiceEnabled = executor.ServiceEnabled
 	castServiceRunning = executor.ServiceRunning
 	castRulesetFn      = func() (string, error) { return allowRulesetFn() }
-	castRepeaterShowFn = func() string { out, _ := uciExec("-q", "show", "mdns_repeater"); return string(out) }
-	castSupportedFn    = func() bool { return fileExists("/usr/sbin/nft") || fileExists("/usr/bin/nft") }
+	// firewall4 (nftables): its command and nft. A router on firewall3
+	// (iptables) has neither the inet fw4 table nor its sets.
+	castSupportedFn = func() bool {
+		return fileExists("/sbin/fw4") && (fileExists("/usr/sbin/nft") || fileExists("/usr/bin/nft"))
+	}
 	castGatewayFn      = func() bool { p := ProbeFwd(); return p.HasWan && p.Firewall }
 	castApplyTableFn   = castApplyTable
 	castRemoveTableFn  = castRemoveTable
@@ -519,6 +522,15 @@ func castRuleOps(secs map[string]uciSection, c CastConfig, nets []CastNetwork, i
 
 // ---- mdns-repeater ----
 
+// castInternetZone: the firewall zone of the active Internet uplink; ""
+// when none is found (no Internet rule then, rather than a guessed name).
+func castInternetZone() string {
+	if z := internetZones(); len(z) > 0 {
+		return pickInternetZone(z)
+	}
+	return ""
+}
+
 // castRuleNames: the names of the rules some ops create (what the running
 // firewall must then have).
 func castRuleNames(ops []executor.Op) []string {
@@ -566,24 +578,13 @@ func castPending() bool {
 	return err != nil || strings.TrimSpace(string(out)) != ""
 }
 
-// castRepeaterSection: mdns-repeater's settings section (the first of its
-// type, whatever its name; "main", the package's own, when there is none).
-func castRepeaterSection() string {
-	for _, line := range strings.Split(castRepeaterShowFn(), "\n") {
-		// mdns_repeater.<section>=mdns_repeater
-		k, v, ok := strings.Cut(strings.TrimSpace(line), "=")
-		if !ok || v != "mdns_repeater" || strings.Count(k, ".") != 1 {
-			continue
-		}
-		if sec := strings.TrimPrefix(k, "mdns_repeater."); sec != k && sec != "" {
-			return sec
-		}
-	}
-	return "main"
-}
+// castRepeaterSection: the section mdns-repeater's init script reads. It
+// reads only the one named "main" (the package's own config, the same in
+// OpenWrt 22.03, 23.05 and 25.12), so that is the one to change.
+const castRepeaterSection = "main"
 
 func castReadRepeaterList() []string {
-	out, err := uciExec("-q", "get", "mdns_repeater."+castRepeaterSection()+".interface")
+	out, err := uciExec("-q", "get", "mdns_repeater."+castRepeaterSection+".interface")
 	if err != nil {
 		return nil
 	}
@@ -832,7 +833,7 @@ func SetCast(req CastConfig) (*CastProbe, bool, error) {
 	}
 
 	secs := parseUCIShow(castFirewallShowFn(), "firewall")
-	ops := castRuleOps(secs, c, nets, pickInternetZone(internetZones()))
+	ops := castRuleOps(secs, c, nets, castInternetZone())
 	names := castRuleNames(ops)
 	c.DevSet = false
 	for _, op := range ops {
@@ -845,7 +846,7 @@ func SetCast(req CastConfig) (*CastProbe, bool, error) {
 		executor.Op{Kind: "initd", Args: []string{"firewall", "reload"}})
 	if touchRepeater {
 		want := castRepeaterWant(c, nets)
-		ops = append(ops, castRepeaterOps(castRepeaterSection(), want)...)
+		ops = append(ops, castRepeaterOps(castRepeaterSection, want)...)
 		if repeaterUsed {
 			ops = append(ops, castServiceOps(true, true)...)
 		} else {

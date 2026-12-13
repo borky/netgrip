@@ -50,6 +50,9 @@ var (
 		return string(out), err
 	}
 	castRunDir       = "/var/run/netgrip-cast"
+	castLeaseFilesFn = castLeaseFiles
+	// firewall4 writes its state file on every start and reload.
+	castFwStatePath  = "/var/run/fw4.state"
 	castSysNet       = "/sys/class/net"
 	castModulesGlob  = "/lib/modules/*/nft_dup_netdev.ko"
 	reCastCounter    = regexp.MustCompile(`counter packets (\d+)`)
@@ -141,6 +144,7 @@ var (
 	castWatchSig string // the devices' interface indexes the table was loaded for
 	castLastErr  string // the last loading error (logged once)
 	castDevLast  string // what the devices' set was last filled with
+	castFwStamp  int64  // the firewall's state file time at that fill
 )
 
 // castApplyTable loads the table for a configuration.
@@ -229,7 +233,18 @@ func castEnsure(force bool) {
 		devs = nil // no table possible: idle until that changes
 	}
 	if c.DevSet {
-		castSyncDevSet(c, nets, force)
+		// A firewall reloaded since the last fill reloaded the set too
+		// (from its file, or empty where firewall4 has no loadfile):
+		// filled again, from a stat, no command.
+		stamp := int64(0)
+		if fi, err := os.Stat(castFwStatePath); err == nil {
+			stamp = fi.ModTime().UnixNano()
+		}
+		castWatchMu.Lock()
+		reloaded := stamp != castFwStamp
+		castFwStamp = stamp
+		castWatchMu.Unlock()
+		castSyncDevSet(c, nets, force || reloaded)
 	}
 	castWatchMu.Lock()
 	same := castWatchSig != "" && castWatchSig == castSignature(devs)
@@ -308,9 +323,11 @@ func castDeviceIPs(c CastConfig, nets []CastNetwork) map[string]string {
 	for ip, mac := range castArpMACs() {
 		note(mac, ip)
 	}
-	if leases, err := ubus.ReadLeases(leasesFilePath); err == nil {
-		for _, l := range leases {
-			note(l.MAC, l.IP)
+	for _, f := range castLeaseFilesFn() {
+		if leases, err := ubus.ReadLeases(f); err == nil {
+			for _, l := range leases {
+				note(l.MAC, l.IP)
+			}
 		}
 	}
 	out := map[string]string{}
@@ -393,4 +410,28 @@ func castDevSetScript(list []string) string {
 		s += "add element inet fw4 " + castDevSet + " { " + strings.Join(list, ", ") + " }\n"
 	}
 	return s
+}
+
+// castLeaseFiles: where dnsmasq keeps its leases, from its config (each
+// instance's leasefile; dnsmasq's default when none is set). The ARP table
+// covers devices whose address came from elsewhere.
+func castLeaseFiles() []string {
+	show, _ := uciShowCached("dhcp")
+	set := map[string]bool{}
+	for _, s := range parseUCIShow(show, "dhcp") {
+		if s.Type == "dnsmasq" {
+			if f := s.Option("leasefile"); f != "" {
+				set[f] = true
+			}
+		}
+	}
+	if len(set) == 0 {
+		set[leasesFilePath] = true
+	}
+	var out []string
+	for f := range set {
+		out = append(out, f)
+	}
+	sort.Strings(out)
+	return out
 }

@@ -409,7 +409,9 @@ func newCastSetRig(t *testing.T) *castSetRig {
 		func() func() { v := castRemoveTableFn; return func() { castRemoveTableFn = v } },
 		func() func() { v := castTablePresentFn; return func() { castTablePresentFn = v } },
 		func() func() { v := castRepeaterListFn; return func() { castRepeaterListFn = v } },
-		func() func() { v := castRepeaterShowFn; return func() { castRepeaterShowFn = v } },
+		func() func() { v := castLeaseFilesFn; return func() { castLeaseFilesFn = v } },
+		func() func() { v := castFwStatePath; return func() { castFwStatePath = v } },
+		func() func() { v := castFwStamp; return func() { castFwStamp = v } },
 		func() func() { v := castFirewallShowFn; return func() { castFirewallShowFn = v } },
 		func() func() { v := castNetworksFn; return func() { castNetworksFn = v } },
 		func() func() { v := castRulesetFn; return func() { castRulesetFn = v } },
@@ -440,7 +442,9 @@ func newCastSetRig(t *testing.T) *castSetRig {
 	castServiceEnabled = func(string) bool { return r.svcEnabled }
 	castServiceRunning = func(string) bool { return r.svcRunning }
 	castRepeaterListFn = func() []string { return append([]string{}, r.repeater...) }
-	castRepeaterShowFn = func() string { return "mdns_repeater.main=mdns_repeater\n" }
+	castLeaseFilesFn = func() []string { return []string{leasesFilePath} }
+	castFwStatePath = filepath.Join(dir, "fw4.state")
+	castFwStamp = 0
 	var snapFW *fakeFW
 	snapRep := ""
 	castSnapshotFn = func(c string) (string, error) {
@@ -793,27 +797,6 @@ func TestSetCastFirstTakeOverRollback(t *testing.T) {
 	}
 }
 
-func TestCastRepeaterSection(t *testing.T) {
-	old := castRepeaterShowFn
-	t.Cleanup(func() { castRepeaterShowFn = old })
-	for show, want := range map[string]string{
-		"":                                   "main",
-		"mdns_repeater.main=mdns_repeater\n": "main",
-		"mdns_repeater.@mdns_repeater[0]=mdns_repeater\nmdns_repeater.@mdns_repeater[0].interface='br-lan.30'\n": "@mdns_repeater[0]",
-		"mdns_repeater.other=x\nmdns_repeater.rep=mdns_repeater\n":                                               "rep",
-	} {
-		castRepeaterShowFn = func() string { return show }
-		if got := castRepeaterSection(); got != want {
-			t.Errorf("%q: %s", show, got)
-		}
-		for _, op := range castRepeaterOps(want, []string{"br-lan.30"}) {
-			if err := executor.Validate(op); err != nil {
-				t.Errorf("%s: %+v: %v", want, op, err)
-			}
-		}
-	}
-}
-
 func TestCastProbeNoAddress(t *testing.T) {
 	r := newCastSetRig(t)
 	if _, _, err := SetCast(castOnConfig()); err != nil {
@@ -861,7 +844,7 @@ func TestCastEnsure(t *testing.T) {
 	castWatchSig, castLastErr = "", ""
 	on := castOnConfig()
 	on.Phones, on.TVs = []string{"lan"}, []string{"lan6", "tvs"} // lan6 shares lan's device
-	on.Enabled = true
+	on.Enabled, on.DevSet = true, true
 	_ = castSave(on)
 	castEnsure(true)
 	castEnsure(false)
@@ -872,6 +855,27 @@ func TestCastEnsure(t *testing.T) {
 	if len(r.nftScripts) == 0 || !strings.Contains(r.nftScripts[len(r.nftScripts)-1], `dup to "br-lan.32"`) ||
 		strings.Contains(r.nftScripts[len(r.nftScripts)-1], `dup to "br-lan.30"`) {
 		t.Errorf("%q", r.nftScripts)
+	}
+	// A firewall reload (its state file rewritten): the set filled again,
+	// the table left alone.
+	fills := func() int {
+		n := 0
+		for _, sc := range r.nftScripts {
+			if strings.HasPrefix(sc, "flush set inet fw4 "+castDevSet) {
+				n++
+			}
+		}
+		return n
+	}
+	before := fills()
+	castEnsure(false)
+	if fills() != before {
+		t.Error("set filled again with nothing changed")
+	}
+	_ = os.WriteFile(castFwStatePath, []byte("{}"), 0o644)
+	castEnsure(false)
+	if fills() != before+1 || loads != 1 {
+		t.Errorf("after a firewall reload: fills %d->%d, loads %d", before, fills(), loads)
 	}
 	mk("br-lan.32", "42") // recreated
 	castEnsure(false)
@@ -886,4 +890,24 @@ func TestCastEnsure(t *testing.T) {
 	if loads != 3 {
 		t.Errorf("no device: loaded %d times", loads)
 	}
+}
+
+func TestCastLeaseFiles(t *testing.T) {
+	for show, want := range map[string]string{
+		"":                           leasesFilePath, // dnsmasq's default
+		"dhcp.@dnsmasq[0]=dnsmasq\n": leasesFilePath,
+		"dhcp.@dnsmasq[0]=dnsmasq\ndhcp.@dnsmasq[0].leasefile='/tmp/a.leases'\ndhcp.guest=dnsmasq\ndhcp.guest.leasefile='/tmp/b.leases'\n": "/tmp/a.leases,/tmp/b.leases",
+	} {
+		SetUciExecForTest(t, func(args ...string) ([]byte, error) {
+			if len(args) == 2 && args[0] == "show" && args[1] == "dhcp" {
+				return []byte(show), nil
+			}
+			return nil, errors.New("not found")
+		})
+		InvalidateKey("ucishow|dhcp")
+		if got := strings.Join(castLeaseFiles(), ","); got != want {
+			t.Errorf("%q: %s", show, got)
+		}
+	}
+	InvalidateKey("ucishow|dhcp")
 }

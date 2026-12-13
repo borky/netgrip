@@ -51,7 +51,9 @@ to network devices fails when one of them does not exist yet (at boot, or a
 VLAN being reconfigured), and inside firewall4 that would stop the whole
 firewall from loading. NetGrip loads it when it starts and after a change,
 for the devices that exist, and again when one of them is recreated
-(checked every two minutes from sysfs, no command). Should it fail, only
+(checked every two minutes from sysfs, no command). After a firewall
+reload (firewall4's state file changes) the devices' address set is filled
+again too. Should it fail, only
 discovery across networks stops.
 
 ## Finding devices
@@ -73,10 +75,23 @@ something changed).
 
 ## Requirements
 
-- firewall4 (nftables) and the kernel package `kmod-nft-netdev`, installed
-  when the feature is switched on (OpenWrt's standard feed).
-- `mdns-repeater` for Chromecast and AirPlay, installed when needed.
+- OpenWrt 22.03 or newer with firewall4 (nftables); a router still on
+  firewall3 (iptables) is told so and nothing is changed.
+- The kernel package `kmod-nft-netdev`, installed when the feature is
+  switched on (OpenWrt's standard feed; apk or opkg, whichever the
+  release uses).
+- `mdns-repeater` for Chromecast and AirPlay, installed when needed. Its
+  init script reads only the `main` section of `/etc/config/mdns_repeater`
+  (22.03 to 25.12), so that is the section NetGrip changes; its
+  `interface` list holds network devices, taken from netifd.
 - The gateway router: the networks must meet on it.
+
+Nothing is tied to one router: networks, their devices and subnets come
+from netifd (ubus), zones and forwardings from the firewall config, the
+Internet zone from the active uplink (no Internet rule when none is
+found), DHCP leases from dnsmasq's configured lease files (plus the ARP
+table), and any bridge, VLAN or plain interface layout works, since the
+copy only needs the network's device name.
 
 If a package cannot be installed, nothing is changed and the card says why.
 
