@@ -20,6 +20,7 @@ package modules
 import (
 	"fmt"
 	"log"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -29,6 +30,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/gnacho/netgrip/internal/ubus"
 )
 
 const castTable = "netgrip_cast"
@@ -46,6 +49,7 @@ var (
 		out, err := exec.Command("nft", "list", "table", "netdev", castTable).CombinedOutput()
 		return string(out), err
 	}
+	castRunDir       = "/var/run/netgrip-cast"
 	castSysNet       = "/sys/class/net"
 	castModulesGlob  = "/lib/modules/*/nft_dup_netdev.ko"
 	reCastCounter    = regexp.MustCompile(`counter packets (\d+)`)
@@ -80,6 +84,23 @@ func castDevices(ifaces []string, nets []CastNetwork) []string {
 	}
 	sort.Strings(out)
 	return out
+}
+
+// castTableDevices: the existing phones' and TVs' devices the table binds
+// to. Two networks on one device: never copy a search back where it came
+// from, so such a device is a phones' one only.
+func castTableDevices(c CastConfig, nets []CastNetwork) (phones, tvs []string) {
+	phones = castDevices(c.Phones, nets)
+	isPhone := map[string]bool{}
+	for _, d := range phones {
+		isPhone[d] = true
+	}
+	for _, d := range castDevices(c.TVs, nets) {
+		if !isPhone[d] {
+			tvs = append(tvs, d)
+		}
+	}
+	return phones, tvs
 }
 
 // castRenderTable is the table for some phones' and TVs' devices: one
@@ -118,11 +139,13 @@ func castReplaceScript(table string) string {
 var (
 	castWatchMu  sync.Mutex
 	castWatchSig string // the devices' interface indexes the table was loaded for
+	castLastErr  string // the last loading error (logged once)
+	castDevLast  string // what the devices' set was last filled with
 )
 
 // castApplyTable loads the table for a configuration.
 func castApplyTable(c CastConfig, nets []CastNetwork) error {
-	phones, tvs := castDevices(c.Phones, nets), castDevices(c.TVs, nets)
+	phones, tvs := castTableDevices(c, nets)
 	table := castRenderTable(phones, tvs)
 	if table == "" {
 		castRemoveTable()
@@ -200,14 +223,33 @@ func castEnsure(force bool) {
 	// The networks' devices from the subnets NetGrip reads anyway (ubus,
 	// cached): no command every two minutes.
 	nets := castNetDevices()
-	devs := append(castDevices(c.Phones, nets), castDevices(c.TVs, nets)...)
+	phones, tvs := castTableDevices(c, nets)
+	devs := append(append([]string{}, phones...), tvs...)
+	if len(phones) == 0 || len(tvs) == 0 {
+		devs = nil // no table possible: idle until that changes
+	}
+	if c.DevSet {
+		castSyncDevSet(c, nets, force)
+	}
 	castWatchMu.Lock()
 	same := castWatchSig != "" && castWatchSig == castSignature(devs)
+	// No device to bind to yet (and nothing changed since): the next
+	// round, not an nft run and a log line every two minutes.
+	idle := castWatchSig == "" && len(devs) == 0 && castLastErr != ""
 	castWatchMu.Unlock()
-	if same && !force {
+	if (same || idle) && !force {
 		return
 	}
-	if err := castApplyTableFn(c, nets); err != nil {
+	err := castApplyTableFn(c, nets)
+	msg := ""
+	if err != nil {
+		msg = err.Error()
+	}
+	castWatchMu.Lock()
+	changed := msg != castLastErr
+	castLastErr = msg
+	castWatchMu.Unlock()
+	if err != nil && changed {
 		log.Printf("cast: discovery copy: %v", err)
 	}
 }
@@ -217,7 +259,8 @@ func castNetDevices() []CastNetwork {
 	var out []CastNetwork
 	for _, sn := range clientSubnetsFn() {
 		if sn.Device != "" {
-			out = append(out, CastNetwork{Interface: sn.Interface, Device: sn.Device})
+			out = append(out, CastNetwork{Interface: sn.Interface, Device: sn.Device,
+				Subnet: castSubnet(sn.Address, sn.Mask)})
 		}
 	}
 	return out
@@ -225,3 +268,129 @@ func castNetDevices() []CastNetwork {
 
 // castPathExists: a file or a directory (fileExists takes files only).
 func castPathExists(p string) bool { _, err := os.Stat(p); return err == nil }
+
+// ---- the devices' address set ----
+
+// castDevSetFile is the set's file, which the firewall reads when it loads
+// the set (tmpfs: NetGrip writes it again when it starts).
+func castDevSetFile() string { return filepath.Join(castRunDir, castDevSet+".txt") }
+
+// castDeviceIPs: each picked device's current IPv4 addresses on the TVs'
+// networks, by MAC, from the ARP table and the DHCP leases (files only).
+func castDeviceIPs(c CastConfig, nets []CastNetwork) map[string]string {
+	by := castNetworkByName(nets)
+	var subnets []string
+	for _, t := range c.TVs {
+		if n, ok := by[t]; ok && n.Subnet != "" {
+			subnets = append(subnets, n.Subnet)
+		}
+	}
+	picked := map[string]bool{}
+	for _, d := range c.Devices {
+		picked[d.MAC] = true
+	}
+	ips := map[string]map[string]bool{}
+	note := func(mac, ip string) {
+		mac = strings.ToLower(mac)
+		if !picked[mac] || net.ParseIP(ip).To4() == nil {
+			return
+		}
+		for _, sn := range subnets {
+			if castInSubnet(ip, sn) {
+				if ips[mac] == nil {
+					ips[mac] = map[string]bool{}
+				}
+				ips[mac][ip] = true
+				return
+			}
+		}
+	}
+	for ip, mac := range castArpMACs() {
+		note(mac, ip)
+	}
+	if leases, err := ubus.ReadLeases(leasesFilePath); err == nil {
+		for _, l := range leases {
+			note(l.MAC, l.IP)
+		}
+	}
+	out := map[string]string{}
+	for mac, set := range ips {
+		var list []string
+		for ip := range set {
+			list = append(list, ip)
+		}
+		sort.Strings(list)
+		out[mac] = strings.Join(list, " ")
+	}
+	return out
+}
+
+// castDevSetList: the set's addresses, sorted.
+func castDevSetList(c CastConfig, nets []CastNetwork) []string {
+	var out []string
+	for _, ips := range castDeviceIPs(c, nets) {
+		out = append(out, strings.Fields(ips)...)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// castWriteDevSetFile writes the set's file (before the firewall loads it).
+func castWriteDevSetFile(c CastConfig, nets []CastNetwork) error {
+	list := castDevSetList(c, nets)
+	if err := castWriteDevFile(list); err != nil {
+		return err
+	}
+	castWatchMu.Lock()
+	castDevLast = strings.Join(list, "\n")
+	castWatchMu.Unlock()
+	return nil
+}
+
+func castWriteDevFile(list []string) error {
+	if err := os.MkdirAll(castRunDir, 0o755); err != nil {
+		return err
+	}
+	body := ""
+	if len(list) > 0 {
+		body = strings.Join(list, "\n") + "\n"
+	}
+	return writeFileAtomic(castDevSetFile(), []byte(body))
+}
+
+// castSyncDevSet fills the running set with the devices' addresses when
+// they changed (or when forced): the file for the next firewall reload, the
+// set itself with nft, no reload.
+func castSyncDevSet(c CastConfig, nets []CastNetwork, force bool) {
+	list := castDevSetList(c, nets)
+	key := strings.Join(list, "\n")
+	castWatchMu.Lock()
+	same := key == castDevLast
+	castWatchMu.Unlock()
+	if same && !force {
+		return
+	}
+	// The running set first, whatever happens to the file: it must never
+	// keep addresses no longer the devices'. A file not written goes, so a
+	// reload loads an empty set (closed) rather than an old one.
+	if err := castWriteDevFile(list); err != nil {
+		log.Printf("cast: %v", err)
+		_ = os.Remove(castDevSetFile())
+	}
+	if err := castNftFn(castDevSetScript(list)); err != nil {
+		log.Printf("cast: the devices' address set: %v", err)
+		return
+	}
+	castWatchMu.Lock()
+	castDevLast = key
+	castWatchMu.Unlock()
+}
+
+// castDevSetScript refills the set in one transaction.
+func castDevSetScript(list []string) string {
+	s := "flush set inet fw4 " + castDevSet + "\n"
+	if len(list) > 0 {
+		s += "add element inet fw4 " + castDevSet + " { " + strings.Join(list, ", ") + " }\n"
+	}
+	return s
+}

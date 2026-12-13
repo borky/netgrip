@@ -196,9 +196,9 @@ const demoCast: T.CastProbe = {
   supported: true,
   config: { enabled: false, phones: [], tvs: [], devices: [], mdns: false, internet: true },
   networks: [
-    { interface: "guest", device: "br-guest", zone: "guest", subnet: "192.168.9.0/24" },
-    { interface: "iot", device: "br-lan.20", zone: "iot", subnet: "192.168.20.0/24" },
-    { interface: "lan", device: "br-lan", zone: "lan", subnet: "192.168.8.0/24" },
+    { interface: "guest", device: "br-guest", zone: "guest", subnet: "198.51.100.0/24" },
+    { interface: "iot", device: "br-lan.20", zone: "iot", subnet: "203.0.113.0/24" },
+    { interface: "lan", device: "br-lan", zone: "lan", subnet: "192.0.2.0/24" },
   ],
   status: { copy_active: false, rules_present: false, repeater_running: false, searches: 0 },
   needs_packages: ["kmod-nft-netdev", "mdns-repeater"],
@@ -919,9 +919,9 @@ export const demoApi: typeof api = {
     await wait(2500, 3200);
     return {
       devices: networks.includes("iot") ? [
-        { mac: "02:00:00:00:00:19", ip: "192.168.20.19", network: "iot", name: "Kitchen Display", model: "DUMMY5", kinds: ["youtube"], dial_ports: [8181], answered: true },
-        { mac: "02:00:00:00:00:21", ip: "192.168.20.21", network: "iot", name: "Living Room TV", model: "Chromecast", kinds: ["chromecast"], answered: true },
-        { mac: "02:00:00:00:00:30", ip: "192.168.20.30", network: "iot", name: "Robot vacuum", kinds: [], answered: false },
+        { mac: "02:00:00:00:00:19", ip: "203.0.113.19", network: "iot", name: "Kitchen Display", model: "DUMMY5", kinds: ["youtube"], dial_ports: [8181], answered: true },
+        { mac: "02:00:00:00:00:21", ip: "203.0.113.21", network: "iot", name: "Living Room TV", model: "Chromecast", kinds: ["chromecast"], answered: true },
+        { mac: "02:00:00:00:00:30", ip: "203.0.113.30", network: "iot", name: "Robot vacuum", kinds: [], answered: false },
       ] : [],
     };
   },

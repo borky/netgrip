@@ -2135,6 +2135,8 @@ export interface CastProbe {
     rules_present: boolean;
     repeater_running: boolean;
     searches: number;
+    /** Picked devices whose address the router does not know right now. */
+    no_address?: string[];
     problems?: string[];
   };
   needs_packages?: string[];

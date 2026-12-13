@@ -35,6 +35,7 @@ const (
 	castListen      = 3 * time.Second
 	castDescMax     = 64 << 10
 	castDescTimeout = 2 * time.Second
+	castFetchBudget = 4 * time.Second
 )
 
 // CastFound is a device on a TV network: one NetGrip knows, one that
@@ -260,11 +261,19 @@ func castFetchDescription(location string) (name, model string, appPort int, ok 
 		model = string(m[1])
 	}
 	if a := resp.Header.Get("Application-URL"); a != "" {
-		if au, err := url.Parse(a); err == nil {
+		// Its port only when it is on the device itself.
+		if au, err := url.Parse(a); err == nil && au.Hostname() == u.Hostname() {
 			appPort, _ = strconv.Atoi(au.Port())
 		}
 	}
 	return allowCleanText(name, castNameMax), allowCleanText(model, castNameMax), appPort, true
+}
+
+// castLocationOf: a description URL is on the device that sent it (plain
+// http, its own address, a port).
+func castLocationOf(location, srcIP string) bool {
+	u, err := url.Parse(location)
+	return err == nil && u.Scheme == "http" && u.Hostname() == srcIP && castPortOf(location) > 0
 }
 
 // castPortOf: the port of a URL (80 when it has none).
@@ -323,6 +332,10 @@ func CastDiscover(networks []string) ([]CastFound, error) {
 		targets = append(targets, target{cn, ip})
 	}
 	found := map[string]*CastFound{} // by IP while discovering
+	fetched := map[string]bool{}     // each description once
+	// Descriptions are read only until then: devices answer two or three
+	// times and a network may hold many, a search stays a few seconds.
+	fetchUntil := time.Now().Add(castListen + castFetchBudget)
 	var mu sync.Mutex
 	var wg sync.WaitGroup
 	for _, t := range targets {
@@ -345,7 +358,21 @@ func CastDiscover(networks []string) ([]CastFound, error) {
 				}
 				mu.Unlock()
 				if loc, dial := castParseSSDP(p.Payload); loc != "" && dial {
-					name, model, appPort, ok := castFetchFn(loc)
+					// Only a device's own description: a LOCATION pointing
+					// elsewhere (the router, another host) is not followed.
+					if !castLocationOf(loc, p.SrcIP) {
+						continue
+					}
+					mu.Lock()
+					first := !fetched[loc] && time.Now().Before(fetchUntil)
+					fetched[loc] = true
+					mu.Unlock()
+					var name, model string
+					var appPort int
+					ok := false
+					if first {
+						name, model, appPort, ok = castFetchFn(loc)
+					}
 					mu.Lock()
 					castAddKind(f, CastYouTube)
 					if ok {

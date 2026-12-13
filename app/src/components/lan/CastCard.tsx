@@ -74,9 +74,23 @@ export function CastCard({ index = 4 }: { index?: number }) {
     return <Card index={index} icon={Cast} title={t("cast.title")}><SkeletonRows rows={3} /></Card>;
   }
   if (!probe.supported) {
+    // Still on from before (the router changed role): it can be switched off.
     return (
-      <Card index={index} icon={Cast} iconTone="muted" title={t("cast.title")} className="opacity-70">
-        <p className="text-small text-muted">{probe.reason}</p>
+      <Card index={index} icon={Cast} iconTone="muted" title={t("cast.title")} className={probe.config.enabled ? "" : "opacity-70"}>
+        <div className="flex flex-col gap-3">
+          <p className="text-small text-muted">{probe.reason}</p>
+          {probe.config.enabled && (
+            <div>
+              <Button variant="ghost" loading={busy} disabled={busy}
+                onClick={() => run(() => api.setCast({ ...probe.config, enabled: false })).then((res) => {
+                  if (res?.state) { setProbe(res.state); setDraft(res.state.config); } else load();
+                })}>
+                {t("cast.turnOff")}
+              </Button>
+            </div>
+          )}
+          {phase && <ActionBanner phase={phase} detail={detail} onDone={clear} />}
+        </div>
       </Card>
     );
   }
@@ -88,7 +102,7 @@ export function CastCard({ index = 4 }: { index?: number }) {
   const toggleDevice = (f: CastFound) =>
     setDraft((d) => {
       if (!d) return d;
-      if (chosen.has(f.mac)) return { ...d, devices: d.devices.filter((x) => x.mac !== f.mac) };
+      if (d.devices.some((x) => x.mac === f.mac)) return { ...d, devices: d.devices.filter((x) => x.mac !== f.mac) };
       const next = [...d.devices, { mac: f.mac, name: f.name, kinds: f.kinds, dial_ports: f.dial_ports }];
       // Chromecast and AirPlay need their announcements carried too.
       const mdns = d.mdns || f.kinds.some((k) => k === "chromecast" || k === "airplay");
@@ -118,7 +132,13 @@ export function CastCard({ index = 4 }: { index?: number }) {
   const st = probe.status;
   const on = probe.config.enabled;
   const ready = draft.phones.length > 0 && draft.tvs.length > 0 && draft.devices.length > 0;
-  const changed = JSON.stringify({ ...draft, enabled: on }) !== JSON.stringify(probe.config);
+  // Compared as the router stores it (networks and devices sorted).
+  const norm = (c: CastConfig) => JSON.stringify({
+    ...c, enabled: on,
+    phones: [...c.phones].sort(), tvs: [...c.tvs].sort(),
+    devices: [...c.devices].sort((a, b) => a.mac.localeCompare(b.mac)),
+  });
+  const changed = norm(draft) !== norm(probe.config);
 
   return (
     <Card
@@ -225,6 +245,12 @@ export function CastCard({ index = 4 }: { index?: number }) {
               <Pill tone={st.rules_present ? "ok" : "danger"}>{st.rules_present ? t("cast.ok") : t("cast.missing")}</Pill>
               {t("cast.stRules")}
             </span>
+            {(st.no_address ?? []).length > 0 && (
+              <span className="flex items-center gap-2">
+                <Pill tone="warn">{t("cast.waiting")}</Pill>
+                {t("cast.stNoAddress", { names: (st.no_address ?? []).join(", ") })}
+              </span>
+            )}
             {probe.config.mdns && (
               <span className="flex items-center gap-2">
                 <Pill tone={st.repeater_running ? "ok" : "danger"}>{st.repeater_running ? t("cast.ok") : t("cast.missing")}</Pill>

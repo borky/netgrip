@@ -100,7 +100,7 @@ func TestCastRuleOps(t *testing.T) {
 	castApplyOps(t, f, castRuleOps(parseUCIShow(f.show(), "firewall"), c, castNets(), "wan"))
 	rules := map[string]*fakeSec{}
 	for _, s := range f.secs {
-		if strings.HasPrefix(s.name, castSectionPrefix) {
+		if strings.HasPrefix(s.name, castSectionPrefix) && s.typ == "rule" {
 			rules[s.opts["name"][0]] = s
 		}
 	}
@@ -142,7 +142,7 @@ func TestCastRuleOps(t *testing.T) {
 	castApplyOps(t, f, castRuleOps(parseUCIShow(f.show(), "firewall"), c, castNets(), "wan"))
 	n := 0
 	for _, s := range f.secs {
-		if strings.HasPrefix(s.name, castSectionPrefix) {
+		if strings.HasPrefix(s.name, castSectionPrefix) && s.typ == "rule" {
 			n++
 		}
 	}
@@ -172,7 +172,7 @@ func TestCastRepeaterWant(t *testing.T) {
 	if got := strings.Join(castRepeaterWant(c, castNets()), ","); got != "br-lan.30,br-lan.33" {
 		t.Errorf("off: %s", got)
 	}
-	for _, op := range castRepeaterOps([]string{"br-lan.30"}) {
+	for _, op := range castRepeaterOps("main", []string{"br-lan.30"}) {
 		if err := executor.Validate(op); err != nil {
 			t.Errorf("%+v: %v", op, err)
 		}
@@ -285,14 +285,24 @@ func TestCastParseUDP(t *testing.T) {
 }
 
 func TestCastFetchDescription(t *testing.T) {
+	appHost := ""
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Application-URL", "http://203.0.113.20:8182/apps/")
+		h := appHost
+		if h == "" {
+			h, _, _ = net.SplitHostPort(r.Host)
+		}
+		w.Header().Set("Application-URL", "http://"+h+":8182/apps/")
 		_, _ = w.Write([]byte(`<?xml version="1.0"?><root><device><friendlyName>Kitchen Display</friendlyName><modelName>DUMMY5</modelName></device></root>`))
 	}))
 	defer srv.Close()
 	name, model, appPort, ok := castFetchDescription(srv.URL + "/dd.xml")
 	if !ok || name != "Kitchen Display" || model != "DUMMY5" || appPort != 8182 {
 		t.Errorf("%q %q %d %v", name, model, appPort, ok)
+	}
+	// An Application-URL on another host: its port is not the device's.
+	appHost = "203.0.113.99"
+	if _, _, appPort, _ := castFetchDescription(srv.URL + "/dd.xml"); appPort != 0 {
+		t.Errorf("foreign Application-URL port %d", appPort)
 	}
 	if _, _, _, ok := castFetchDescription("ftp://x"); ok {
 		t.Error("non-http fetched")
@@ -360,162 +370,520 @@ func TestCastDiscover(t *testing.T) {
 	}
 }
 
-func TestSetCastOnOffAndRollback(t *testing.T) {
-	f := castFW()
-	installFakeFW(t, f)
+// castSetRig fakes the router for SetCast: the firewall config, a running
+// firewall built from it, mdns-repeater (its list and its service), the
+// packages, the table and the ARP table.
+type castSetRig struct {
+	f                      *fakeFW
+	modPresent, binPresent bool
+	repeater               []string
+	svcEnabled, svcRunning bool
+	svcOps                 []string
+	installed              []string
+	tableOn, tableFails    bool
+	dropRunning            bool // the running firewall leaves the rules out
+	nftScripts             []string
+	nets                   []CastNetwork
+}
+
+func newCastSetRig(t *testing.T) *castSetRig {
+	r := &castSetRig{f: castFW(), repeater: []string{"br-lan.33"}, nets: castNets()}
+	installFakeFW(t, r.f)
 	dir := t.TempDir()
-	saved := struct {
-		store                                   string
-		apply                                   func([]executor.Op, []executor.Op) error
-		snap                                    func(string) (string, error)
-		restore                                 func(string, string) error
-		run                                     func(executor.Op) error
-		pending, mod, bin, init, sup, gw, svcFn any
-		applyT                                  func(CastConfig, []CastNetwork) error
-		removeT                                 func()
-		present                                 func() (bool, int64)
-		list                                    func() []string
-		show                                    func() string
-		nets                                    func() []CastNetwork
-	}{castStorePath, castApplyFn, castSnapshotFn, castRestoreFn, castRunFn, castPendingFn, castNftModuleFn, castRepeaterBinFn, castRepeaterInitFn, castSupportedFn, castGatewayFn, castServiceEnabled,
-		castApplyTableFn, castRemoveTableFn, castTablePresentFn, castRepeaterListFn, castFirewallShowFn, castNetworksFn}
-	t.Cleanup(func() {
-		castStorePath, castApplyFn, castSnapshotFn, castRestoreFn, castRunFn = saved.store, saved.apply, saved.snap, saved.restore, saved.run
-		castPendingFn, castNftModuleFn = saved.pending.(func() bool), saved.mod.(func() bool)
-		castRepeaterBinFn, castRepeaterInitFn = saved.bin.(func() bool), saved.init.(func() bool)
-		castSupportedFn, castGatewayFn = saved.sup.(func() bool), saved.gw.(func() bool)
-		castServiceEnabled = saved.svcFn.(func(string) bool)
-		castApplyTableFn, castRemoveTableFn, castTablePresentFn = saved.applyT, saved.removeT, saved.present
-		castRepeaterListFn, castFirewallShowFn, castNetworksFn = saved.list, saved.show, saved.nets
-	})
+	// Every seam put back after the test.
+	vars := []func() func(){
+		func() func() { v := castStorePath; return func() { castStorePath = v } },
+		func() func() { v := castApplyFn; return func() { castApplyFn = v } },
+		func() func() { v := castSnapshotFn; return func() { castSnapshotFn = v } },
+		func() func() { v := castRestoreFn; return func() { castRestoreFn = v } },
+		func() func() { v := castRunFn; return func() { castRunFn = v } },
+		func() func() { v := castPendingFn; return func() { castPendingFn = v } },
+		func() func() { v := castNftModuleFn; return func() { castNftModuleFn = v } },
+		func() func() { v := castRepeaterBinFn; return func() { castRepeaterBinFn = v } },
+		func() func() { v := castRepeaterInitFn; return func() { castRepeaterInitFn = v } },
+		func() func() { v := castSupportedFn; return func() { castSupportedFn = v } },
+		func() func() { v := castGatewayFn; return func() { castGatewayFn = v } },
+		func() func() { v := castServiceEnabled; return func() { castServiceEnabled = v } },
+		func() func() { v := castServiceRunning; return func() { castServiceRunning = v } },
+		func() func() { v := castApplyTableFn; return func() { castApplyTableFn = v } },
+		func() func() { v := castRemoveTableFn; return func() { castRemoveTableFn = v } },
+		func() func() { v := castTablePresentFn; return func() { castTablePresentFn = v } },
+		func() func() { v := castRepeaterListFn; return func() { castRepeaterListFn = v } },
+		func() func() { v := castRepeaterShowFn; return func() { castRepeaterShowFn = v } },
+		func() func() { v := castFirewallShowFn; return func() { castFirewallShowFn = v } },
+		func() func() { v := castNetworksFn; return func() { castNetworksFn = v } },
+		func() func() { v := castRulesetFn; return func() { castRulesetFn = v } },
+		func() func() { v := castNftFn; return func() { castNftFn = v } },
+		func() func() { v := castRunDir; return func() { castRunDir = v } },
+		func() func() { v := arpFilePath; return func() { arpFilePath = v } },
+		func() func() { v := leasesFilePath; return func() { leasesFilePath = v } },
+		func() func() { v := castDevLast; return func() { castDevLast = v } },
+	}
+	for _, save := range vars {
+		t.Cleanup(save())
+	}
 	castStorePath = filepath.Join(dir, "cast.json")
+	castRunDir = filepath.Join(dir, "run")
+	leasesFilePath = filepath.Join(dir, "leases")
+	arpFilePath = filepath.Join(dir, "arp")
+	_ = os.WriteFile(arpFilePath, []byte("IP address HW type Flags HW address Mask Device\n"+
+		"203.0.113.20 0x1 0x2 "+castTV+" * br-lan.32\n198.51.100.5 0x1 0x2 02:00:00:00:00:09 * br-lan.31\n"), 0o644)
+	castDevLast = ""
 	castSupportedFn = func() bool { return true }
 	castGatewayFn = func() bool { return true }
 	castPendingFn = func() bool { return false }
-	castNetworksFn = castNets
-	castFirewallShowFn = f.show
-	modPresent, binPresent := false, false
-	castNftModuleFn = func() bool { return modPresent }
-	castRepeaterBinFn = func() bool { return binPresent }
-	castRepeaterInitFn = func() bool { return binPresent }
-	castServiceEnabled = func(string) bool { return true }
-	repeater := []string{"br-lan.33"} // set up by hand before
-	castRepeaterListFn = func() []string { return repeater }
-	var installed []string
-	var snap *fakeFW
+	castNetworksFn = func() []CastNetwork { return r.nets }
+	castFirewallShowFn = r.f.show
+	castNftModuleFn = func() bool { return r.modPresent }
+	castRepeaterBinFn = func() bool { return r.binPresent }
+	castRepeaterInitFn = func() bool { return r.binPresent }
+	castServiceEnabled = func(string) bool { return r.svcEnabled }
+	castServiceRunning = func(string) bool { return r.svcRunning }
+	castRepeaterListFn = func() []string { return append([]string{}, r.repeater...) }
+	castRepeaterShowFn = func() string { return "mdns_repeater.main=mdns_repeater\n" }
+	var snapFW *fakeFW
+	snapRep := ""
 	castSnapshotFn = func(c string) (string, error) {
 		if c == "firewall" {
-			snap = f.clone()
+			snapFW = r.f.clone()
+		} else {
+			snapRep = strings.Join(r.repeater, ",")
 		}
 		return "snap", nil
 	}
 	castRestoreFn = func(c, _ string) error {
-		if c == "firewall" && snap != nil {
-			f.secs = snap.secs
+		if c == "firewall" {
+			r.f.secs = snapFW.secs
+		} else {
+			r.repeater = strings.Fields(strings.ReplaceAll(snapRep, ",", " "))
 		}
 		return nil
+	}
+	service := func(op executor.Op) {
+		r.svcOps = append(r.svcOps, op.Args[1])
+		switch op.Args[1] {
+		case "enable":
+			r.svcEnabled = true
+		case "disable":
+			r.svcEnabled = false
+		case "restart":
+			r.svcRunning = true
+		case "stop":
+			r.svcRunning = false
+		}
 	}
 	castApplyFn = func(ops []executor.Op, _ []executor.Op) error {
 		for _, op := range ops {
 			if err := executor.Validate(op); err != nil {
 				return err
 			}
-			if strings.HasPrefix(op.Args[0], "mdns_repeater.main.interface") {
-				if op.Kind == "uci_delete" {
-					repeater = nil
-				} else if op.Kind == "uci_add_list" {
-					repeater = append(repeater, op.Args[1])
+			switch {
+			case op.Kind == "initd" && op.Args[0] == "mdns-repeater":
+				service(op)
+			case op.Kind == "initd":
+			case op.Args[0] == "mdns_repeater.main.interface" && op.Kind == "uci_delete":
+				r.repeater = nil
+			case op.Args[0] == "mdns_repeater.main.interface" && op.Kind == "uci_add_list":
+				r.repeater = append(r.repeater, op.Args[1])
+			case strings.HasPrefix(op.Args[0], "mdns_repeater"):
+			default:
+				if err := r.f.run(op); err != nil {
+					return err
 				}
-				continue
-			}
-			if strings.HasPrefix(op.Args[0], "mdns_repeater") || op.Kind == "initd" {
-				continue
-			}
-			if err := f.run(op); err != nil {
-				return err
 			}
 		}
 		return nil
 	}
 	castRunFn = func(op executor.Op) error {
-		if op.Kind == "pkg_add" {
-			installed = append(installed, op.Args...)
+		switch op.Kind {
+		case "pkg_add":
+			r.installed = append(r.installed, op.Args...)
 			for _, p := range op.Args {
-				if p == "kmod-nft-netdev" {
-					modPresent = true
-				}
-				if p == "mdns-repeater" {
-					binPresent = true
-				}
+				r.modPresent = r.modPresent || p == "kmod-nft-netdev"
+				r.binPresent = r.binPresent || p == "mdns-repeater"
+			}
+		case "initd":
+			if op.Args[0] == "mdns-repeater" {
+				service(op)
 			}
 		}
 		return nil
 	}
-	tableOn := false
-	tableFails := false
 	castApplyTableFn = func(CastConfig, []CastNetwork) error {
-		if tableFails {
+		if r.tableFails {
 			return errors.New("no such device")
 		}
-		tableOn = true
+		r.tableOn = true
 		return nil
 	}
-	castRemoveTableFn = func() { tableOn = false }
-	castTablePresentFn = func() (bool, int64) { return tableOn, 7 }
-	before := f.show()
+	castRemoveTableFn = func() { r.tableOn = false }
+	castTablePresentFn = func() (bool, int64) { return r.tableOn, 7 }
+	castRulesetFn = func() (string, error) {
+		var b strings.Builder
+		for _, sec := range r.f.secs {
+			if sec.typ == "rule" && len(sec.opts["name"]) > 0 && !r.dropRunning {
+				b.WriteString(`ip saddr 192.0.2.9 accept comment "!fw4: ` + sec.opts["name"][0] + `"` + "\n")
+			}
+		}
+		return b.String(), nil
+	}
+	castNftFn = func(s string) error { r.nftScripts = append(r.nftScripts, s); return nil }
+	return r
+}
 
-	on := CastConfig{Enabled: true, Phones: []string{"lan"}, TVs: []string{"tvs"}, MDNS: true,
+func castOnConfig() CastConfig {
+	return CastConfig{Enabled: true, Phones: []string{"guests", "lan"}, TVs: []string{"tvs"}, MDNS: true,
 		Devices: []CastDevice{{MAC: castTV, Kinds: []string{CastYouTube}, DialPorts: []int{8181}}}}
+}
+
+func TestSetCastOnOffAndRollback(t *testing.T) {
+	r := newCastSetRig(t)
+	before := r.f.show()
+	on := castOnConfig()
 	p, rb, err := SetCast(on)
 	if err != nil || rb {
 		t.Fatalf("on: rb=%v %v", rb, err)
 	}
-	if strings.Join(installed, ",") != "kmod-nft-netdev,mdns-repeater" || !tableOn {
-		t.Errorf("installed %v table %v", installed, tableOn)
+	if strings.Join(r.installed, ",") != "kmod-nft-netdev,mdns-repeater" || !r.tableOn {
+		t.Errorf("installed %v table %v", r.installed, r.tableOn)
 	}
-	if strings.Join(repeater, ",") != "br-lan.30,br-lan.32,br-lan.33" {
-		t.Errorf("repeater %v", repeater)
+	if strings.Join(r.repeater, ",") != "br-lan.30,br-lan.31,br-lan.32,br-lan.33" {
+		t.Errorf("repeater %v", r.repeater)
 	}
-	if !p.Status.CopyActive || !p.Status.RulesPresent || p.Status.Searches != 7 {
+	if !r.svcEnabled || !r.svcRunning {
+		t.Errorf("repeater service %v", r.svcOps)
+	}
+	if !p.Status.CopyActive || !p.Status.RulesPresent || p.Status.Searches != 7 || len(p.Status.Problems) != 0 {
 		t.Errorf("status %+v", p.Status)
 	}
-	if c := castLoad(); !c.Repeater.Taken || strings.Join(c.Repeater.Kept, ",") != "br-lan.33" {
+	c := castLoad()
+	if !c.Repeater.Taken || strings.Join(c.Repeater.Kept, ",") != "br-lan.33" || c.Repeater.WasEnabled || c.Repeater.WasRunning {
 		t.Errorf("repeater not remembered: %+v", c.Repeater)
 	}
+	// guests may not reach tvs: the control rule, to the devices' set only,
+	// and the set's file holds the TV's address (not the other network's).
+	if !c.DevSet {
+		t.Error("the devices' set not used")
+	}
+	if set := r.f.find(castDevSet); set == nil || set.opts["match"][0] != "dest_ip" {
+		t.Errorf("set section %+v", set)
+	}
+	var ctl *fakeSec
+	for _, s := range r.f.secs {
+		if strings.HasPrefix(s.name, castSectionPrefix+"ctl_") {
+			ctl = s
+		}
+	}
+	if ctl == nil || strings.Join(ctl.opts["ipset"], "") != castDevSet || ctl.opts["family"][0] != "ipv4" {
+		t.Errorf("control rule %+v", ctl)
+	}
+	if b, _ := os.ReadFile(castDevSetFile()); string(b) != "203.0.113.20\n" {
+		t.Errorf("set file %q", b)
+	}
 
-	// A failing copy: everything put back.
-	tableFails = true
-	afterOn := f.show()
-	on.Devices = append(on.Devices, CastDevice{MAC: "02:00:00:00:00:02"})
-	if _, rb, err := SetCast(on); err == nil || !rb {
+	// A failing copy: everything put back, the repeater too.
+	r.tableFails = true
+	afterOn, repOn := r.f.show(), strings.Join(r.repeater, ",")
+	more := on
+	more.Devices = append(append([]CastDevice{}, on.Devices...), CastDevice{MAC: "02:00:00:00:00:02"})
+	if _, rb, err := SetCast(more); err == nil || !rb {
 		t.Fatalf("failure not rolled back: rb=%v %v", rb, err)
 	}
-	if f.show() != afterOn || len(castLoad().Devices) != 1 {
+	if r.f.show() != afterOn || len(castLoad().Devices) != 1 || strings.Join(r.repeater, ",") != repOn {
 		t.Errorf("not restored")
 	}
-	tableFails = false
+	r.tableFails = false
 
-	// Off: the rules go, mdns-repeater back as it was, the table gone.
-	if _, _, err := SetCast(CastConfig{}); err != nil {
+	// The running firewall leaves the rules out: rolled back.
+	r.dropRunning = true
+	if _, rb, err := SetCast(more); err == nil || !rb || !strings.Contains(err.Error(), "left out") {
+		t.Fatalf("missing running rules accepted: rb=%v %v", rb, err)
+	}
+	if r.f.show() != afterOn || len(castLoad().Devices) != 1 {
+		t.Errorf("not restored after the check")
+	}
+	r.dropRunning = false
+
+	// Off, with the TVs' network gone meanwhile: still works; the rules go,
+	// mdns-repeater back as it was (it was neither enabled nor running),
+	// the table and the set's file gone.
+	r.nets = castNets()[:2]
+	r.svcOps = nil
+	if _, _, err := SetCast(CastConfig{Phones: on.Phones, TVs: on.TVs, Devices: on.Devices}); err != nil {
 		t.Fatal(err)
 	}
-	if f.show() != before {
-		t.Errorf("firewall not as before:\n%s", f.show())
+	if r.f.show() != before {
+		t.Errorf("firewall not as before:\n%s", r.f.show())
 	}
-	if strings.Join(repeater, ",") != "br-lan.33" || tableOn {
-		t.Errorf("repeater %v table %v", repeater, tableOn)
+	if strings.Join(r.repeater, ",") != "br-lan.33" || r.tableOn || r.svcEnabled || r.svcRunning {
+		t.Errorf("repeater %v (%v) table %v", r.repeater, r.svcOps, r.tableOn)
 	}
-	if c := castLoad(); c.Repeater.Taken {
-		t.Error("repeater still marked taken")
+	if c := castLoad(); c.Repeater.Taken || c.DevSet {
+		t.Errorf("still marked: %+v", c)
+	}
+	if _, err := os.Stat(castDevSetFile()); err == nil {
+		t.Error("the set's file left")
 	}
 
-	// Staged firewall changes elsewhere: refused.
+	// Staged changes elsewhere: refused.
+	r.nets = castNets()
 	castPendingFn = func() bool { return true }
 	if _, _, err := SetCast(on); !errors.Is(err, errAllowPending) {
 		t.Errorf("pending: %v", err)
 	}
 }
 
+// The repeater was running and enabled before: given back running and
+// enabled, with the user's own list.
+func TestSetCastRepeaterGivenBack(t *testing.T) {
+	r := newCastSetRig(t)
+	r.binPresent, r.modPresent, r.svcEnabled, r.svcRunning = true, true, true, true
+	if _, _, err := SetCast(castOnConfig()); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := SetCast(CastConfig{}); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(r.repeater, ",") != "br-lan.33" || !r.svcEnabled || !r.svcRunning {
+		t.Errorf("repeater %v %v", r.repeater, r.svcOps)
+	}
+	// Running before with no list of its own: nothing to repeat, stopped.
+	r = newCastSetRig(t)
+	r.repeater = nil
+	r.binPresent, r.modPresent, r.svcEnabled, r.svcRunning = true, true, true, true
+	if _, _, err := SetCast(castOnConfig()); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := SetCast(CastConfig{}); err != nil {
+		t.Fatal(err)
+	}
+	if len(r.repeater) != 0 || r.svcRunning || !r.svcEnabled {
+		t.Errorf("repeater %v %v", r.repeater, r.svcOps)
+	}
+}
+
+// Phones and TVs in one firewall zone: no rule needed (the copy is), and
+// switching on works.
+func TestSetCastSameZone(t *testing.T) {
+	r := newCastSetRig(t)
+	r.modPresent = true
+	r.nets = append(castNets(), CastNetwork{Interface: "lan2", Device: "br-lan.34", Zone: "lan", Subnet: "192.0.2.128/25"})
+	on := CastConfig{Enabled: true, Phones: []string{"lan"}, TVs: []string{"lan2"},
+		Devices: []CastDevice{{MAC: castTV, Kinds: []string{CastYouTube}, DialPorts: []int{8181}}}}
+	p, _, err := SetCast(on)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !r.tableOn || !p.Status.RulesPresent {
+		t.Errorf("table %v status %+v", r.tableOn, p.Status)
+	}
+}
+
+// The router no longer qualifies: switching on refused, switching off works.
+func TestSetCastOffWhenUnsupported(t *testing.T) {
+	r := newCastSetRig(t)
+	if _, _, err := SetCast(castOnConfig()); err != nil {
+		t.Fatal(err)
+	}
+	castGatewayFn = func() bool { return false }
+	if _, _, err := SetCast(castOnConfig()); err == nil {
+		t.Error("on accepted on a router that does not qualify")
+	}
+	if _, _, err := SetCast(CastConfig{}); err != nil {
+		t.Fatal(err)
+	}
+	if r.tableOn || castLoad().Enabled {
+		t.Error("not off")
+	}
+}
+
+func TestCastDevSet(t *testing.T) {
+	r := newCastSetRig(t)
+	_ = r
+	_ = os.WriteFile(leasesFilePath, []byte("1999999999 02:00:00:00:00:02 203.0.113.30 tv2 *\n"), 0o644)
+	c := castOnConfig()
+	c.Devices = append(c.Devices, CastDevice{MAC: "02:00:00:00:00:02"}, CastDevice{MAC: "02:00:00:00:00:09"})
+	got := castDevSetList(c, castNets())
+	// The other network's address of a picked device is not the TVs'.
+	if strings.Join(got, ",") != "203.0.113.20,203.0.113.30" {
+		t.Errorf("%v", got)
+	}
+	castSyncDevSet(c, castNets(), false)
+	castSyncDevSet(c, castNets(), false) // unchanged: nothing run
+	if len(r.nftScripts) != 1 || r.nftScripts[0] != "flush set inet fw4 netgrip_cast_devs\nadd element inet fw4 netgrip_cast_devs { 203.0.113.20, 203.0.113.30 }\n" {
+		t.Errorf("%q", r.nftScripts)
+	}
+	if castDevSetScript(nil) != "flush set inet fw4 netgrip_cast_devs\n" {
+		t.Error("empty set script")
+	}
+}
+
+func TestCastLocationOf(t *testing.T) {
+	for loc, want := range map[string]bool{
+		"http://203.0.113.20:8181/dd.xml": true,
+		"http://203.0.113.20/dd.xml":      true,
+		"http://127.0.0.1:80/":            false,
+		"http://203.0.113.21:8181/":       false,
+		"https://203.0.113.20:8181/":      false,
+	} {
+		if castLocationOf(loc, "203.0.113.20") != want {
+			t.Errorf("%s", loc)
+		}
+	}
+}
+
 func castCaptureFnFake(pkts []castPacket) func(string, net.IP, time.Duration, [][]byte) ([]castPacket, error) {
 	return func(string, net.IP, time.Duration, [][]byte) ([]castPacket, error) { return pkts, nil }
+}
+
+// One zone for both sides: rules only when its forward policy does not
+// accept, and the mDNS rule once.
+func TestCastRuleOpsSameZone(t *testing.T) {
+	nets := append(castNets(), CastNetwork{Interface: "guests2", Device: "br-lan.35", Zone: "guests", Subnet: "198.51.100.128/25"})
+	c := CastConfig{Enabled: true, Phones: []string{"guests"}, TVs: []string{"guests2"}, MDNS: true,
+		Devices: []CastDevice{{MAC: castTV, Kinds: []string{CastYouTube}, DialPorts: []int{8181}}}}
+	names := func(f *fakeFW) []string {
+		var out []string
+		for _, op := range castRuleOps(parseUCIShow(f.show(), "firewall"), c, nets, "wan") {
+			if strings.HasSuffix(op.Args[0], ".name") && strings.HasPrefix(op.Args[1], castRuleNamePrefix) {
+				out = append(out, op.Args[1])
+			}
+		}
+		return out
+	}
+	f := castFW() // guests: no forward policy set (not ACCEPT)
+	got := strings.Join(names(f), "|")
+	if got != "netgrip cast: guests devices answer guests phones|netgrip cast: guests phones control guests devices|netgrip cast: mDNS from guests to the router" {
+		t.Errorf("%s", got)
+	}
+	f = &fakeFW{}
+	f.add("", "zone", "name", "guests", "network", "guests guests2", "input", "REJECT", "forward", "ACCEPT")
+	if got := strings.Join(names(f), "|"); got != "netgrip cast: mDNS from guests to the router" {
+		t.Errorf("forward accepted: %s", got)
+	}
+}
+
+// A first take-over that fails: the package just installed is left as it
+// was before (off), the firewall and the list as they were.
+func TestSetCastFirstTakeOverRollback(t *testing.T) {
+	r := newCastSetRig(t)
+	r.tableFails = true
+	before := r.f.show()
+	if _, rb, err := SetCast(castOnConfig()); err == nil || !rb {
+		t.Fatalf("rb=%v %v", rb, err)
+	}
+	if r.svcEnabled || r.svcRunning || r.f.show() != before || strings.Join(r.repeater, ",") != "br-lan.33" {
+		t.Errorf("service %v (%v) repeater %v", r.svcEnabled || r.svcRunning, r.svcOps, r.repeater)
+	}
+	if castLoad().Enabled {
+		t.Error("saved as on")
+	}
+	if _, err := os.Stat(castDevSetFile()); err == nil {
+		t.Error("the set's file left")
+	}
+	// Enabled and running before: back to that after a failure.
+	r = newCastSetRig(t)
+	r.binPresent, r.modPresent, r.svcEnabled, r.svcRunning = true, true, true, true
+	r.tableFails = true
+	if _, _, err := SetCast(castOnConfig()); err == nil {
+		t.Fatal("no error")
+	}
+	if !r.svcEnabled || !r.svcRunning {
+		t.Errorf("service %v", r.svcOps)
+	}
+}
+
+func TestCastRepeaterSection(t *testing.T) {
+	old := castRepeaterShowFn
+	t.Cleanup(func() { castRepeaterShowFn = old })
+	for show, want := range map[string]string{
+		"":                                   "main",
+		"mdns_repeater.main=mdns_repeater\n": "main",
+		"mdns_repeater.@mdns_repeater[0]=mdns_repeater\nmdns_repeater.@mdns_repeater[0].interface='br-lan.30'\n": "@mdns_repeater[0]",
+		"mdns_repeater.other=x\nmdns_repeater.rep=mdns_repeater\n":                                               "rep",
+	} {
+		castRepeaterShowFn = func() string { return show }
+		if got := castRepeaterSection(); got != want {
+			t.Errorf("%q: %s", show, got)
+		}
+		for _, op := range castRepeaterOps(want, []string{"br-lan.30"}) {
+			if err := executor.Validate(op); err != nil {
+				t.Errorf("%s: %+v: %v", want, op, err)
+			}
+		}
+	}
+}
+
+func TestCastProbeNoAddress(t *testing.T) {
+	r := newCastSetRig(t)
+	if _, _, err := SetCast(castOnConfig()); err != nil {
+		t.Fatal(err)
+	}
+	c := castLoad()
+	c.Devices = append(c.Devices, CastDevice{MAC: "02:00:00:00:00:03", Name: "Bedroom TV"})
+	if err := castSave(c); err != nil {
+		t.Fatal(err)
+	}
+	p := ProbeCast()
+	if strings.Join(p.Status.NoAddress, ",") != "Bedroom TV" {
+		t.Errorf("%+v", p.Status)
+	}
+	_ = r
+}
+
+// The two-minute check: the table loaded again only when a device changed,
+// also when one device serves both sides; idle with no device.
+func TestCastEnsure(t *testing.T) {
+	r := newCastSetRig(t)
+	_ = r
+	dir := t.TempDir()
+	oldSys, oldSub, oldSig, oldErr := castSysNet, clientSubnetsFn, castWatchSig, castLastErr
+	t.Cleanup(func() { castSysNet, clientSubnetsFn, castWatchSig, castLastErr = oldSys, oldSub, oldSig, oldErr })
+	castSysNet = dir
+	mk := func(dev, idx string) {
+		_ = os.MkdirAll(filepath.Join(dir, dev), 0o755)
+		_ = os.WriteFile(filepath.Join(dir, dev, "ifindex"), []byte(idx+"\n"), 0o644)
+	}
+	mk("br-lan.30", "10")
+	mk("br-lan.32", "12")
+	subs := []ubus.Subnet{
+		{Interface: "lan", Device: "br-lan.30", Address: "192.0.2.1", Mask: 24},
+		{Interface: "lan6", Device: "br-lan.30", Address: "192.0.2.129", Mask: 25},
+		{Interface: "tvs", Device: "br-lan.32", Address: "203.0.113.1", Mask: 24},
+	}
+	clientSubnetsFn = func() []ubus.Subnet { return subs }
+	loads := 0
+	castApplyTableFn = func(c CastConfig, nets []CastNetwork) error {
+		loads++
+		err := castApplyTable(c, nets)
+		return err
+	}
+	castWatchSig, castLastErr = "", ""
+	on := castOnConfig()
+	on.Phones, on.TVs = []string{"lan"}, []string{"lan6", "tvs"} // lan6 shares lan's device
+	on.Enabled = true
+	_ = castSave(on)
+	castEnsure(true)
+	castEnsure(false)
+	castEnsure(false)
+	if loads != 1 {
+		t.Errorf("loaded %d times", loads)
+	}
+	if len(r.nftScripts) == 0 || !strings.Contains(r.nftScripts[len(r.nftScripts)-1], `dup to "br-lan.32"`) ||
+		strings.Contains(r.nftScripts[len(r.nftScripts)-1], `dup to "br-lan.30"`) {
+		t.Errorf("%q", r.nftScripts)
+	}
+	mk("br-lan.32", "42") // recreated
+	castEnsure(false)
+	if loads != 2 {
+		t.Errorf("not loaded again after a change: %d", loads)
+	}
+	// The TVs' device gone: tried once, then idle.
+	_ = os.RemoveAll(filepath.Join(dir, "br-lan.32"))
+	castEnsure(false)
+	castEnsure(false)
+	castEnsure(false)
+	if loads != 3 {
+		t.Errorf("no device: loaded %d times", loads)
+	}
 }

@@ -25,14 +25,26 @@ behind it is set up and removed by NetGrip.
 | Piece | How | Labelled |
 | --- | --- | --- |
 | SSDP search copied to the TVs' networks | a netdev table at the ingress of the phones' network devices, `dup to` each TV network device; the phone's address is kept, so the TV answers it directly | table `netgrip_cast` |
-| The chosen devices answer the phones | firewall rule TVs' zone → phones' zone, UDP, `src_mac` of the chosen devices (no static lease needed; the rest of the TVs' network stays closed to the phones) | `netgrip_cast_ans_*` |
-| Casting ports, phones → TVs | only when the phones' zone has no forwarding to the TVs' zone already: the devices' DIAL ports plus Chromecast's and AirPlay's | `netgrip_cast_ctl_*` |
+| The chosen devices answer the phones | firewall rule TVs' zone → phones' zone, UDP over IPv4, `src_mac` of the chosen devices (no static lease needed) | `netgrip_cast_ans_*` |
+| Casting ports, phones → TVs | only when the phones' zone has no forwarding to the TVs' zone already: the devices' DIAL ports plus Chromecast's and AirPlay's, **to the chosen devices' addresses only** (the set below); the rest of the TVs' network stays closed to the phones | `netgrip_cast_ctl_*` |
+| The chosen devices' addresses | a firewall4 set (`match dest_ip`), filled by NetGrip with each chosen device's current IPv4 address, read by MAC from the ARP table and the DHCP leases (checked every two minutes; only addresses inside the TVs' networks). Its file is on tmpfs (`/var/run/netgrip-cast`); until a device's address is known, the phones cannot reach its ports, and the card says so | set `netgrip_cast_devs` |
 | HTTPS to the Internet (optional) | only when the TVs' zone has no forwarding to the Internet: TCP 443 for the chosen devices | `netgrip_cast_web_*` |
 | Chromecast / AirPlay announcements | `mdns-repeater` on the chosen networks' devices, plus UDP 5353 to the router where the zone rejects input | `netgrip_cast_mdns_*` |
 
+When the phones' and the TVs' networks are in the same firewall zone, the
+zone's own forward policy decides between them: the answer and control
+rules are added only when that policy is not ACCEPT.
+
 Rule names read "netgrip cast: …". Switching off removes exactly these, and
 puts `mdns-repeater` back as it was before NetGrip took it over (its
-interface list and whether it was enabled).
+interface list, whether it was enabled and whether it was running).
+Switching off works even when a chosen network has since been removed, or
+the router no longer qualifies (the card then shows only the reason and a
+"Switch off" button).
+
+After a change NetGrip checks the **running** firewall (the `nft` ruleset),
+not only the configuration: if firewall4 left a rule out, the previous
+configuration is restored and the card says which rule.
 
 The copy table is loaded by NetGrip itself, not by firewall4: a chain bound
 to network devices fails when one of them does not exist yet (at boot, or a
@@ -51,7 +63,13 @@ rejects input drops them before any normal socket). Each DIAL device's
 description gives its name and ports. The devices NetGrip already lists on
 those networks are shown too, so one that is off can still be picked.
 
-Nothing runs in the background apart from the two-minute device check.
+"Find devices" only reads a description from the device that answered (its
+LOCATION must point at its own address), each one once, and stops reading
+descriptions a few seconds after the search.
+
+Nothing runs in the background apart from the two-minute check (device
+indexes from sysfs, the ARP table and the leases file: no command unless
+something changed).
 
 ## Requirements
 
@@ -70,6 +88,10 @@ If a package cannot be installed, nothing is changed and the card says why.
   port may have changed).
 - It connects but the video never starts: allow the devices HTTPS to the
   Internet.
+- Everything shows OK but the TV still never appears: a rule of your own
+  that blocks the TVs' zone from the phones' zone, placed earlier in the
+  firewall's rule list, wins over NetGrip's (which are added at the end).
+  Move NetGrip's "netgrip cast: …" rules above it, or narrow your rule.
 
 AirPlay 2 may open more connections than these (from the receiver back to
 the phone, on changing ports); it is carried as far as the answer rule
